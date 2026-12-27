@@ -576,19 +576,19 @@ impl State {
     fn drive_recv(&mut self, cx: &mut Context<'_>) -> Result<bool, io::Error> {
         let get_time = || self.runtime.now();
         self.recv_state.recv_limiter.start_cycle(get_time);
+        let mut prev_keep_going = false;
         if let Some(socket) = &mut self.prev_socket {
-            // We don't care about the `PollProgress` from old sockets.
-            let poll_res = self.recv_state.poll_socket(
+            match self.recv_state.poll_socket(
                 cx,
                 &mut self.inner,
                 &mut **socket,
                 &mut self.sender,
                 &*self.runtime,
-            );
-            if poll_res.is_err() {
-                self.prev_socket = None;
+            ) {
+                Ok(progress) => prev_keep_going = progress.keep_going,
+                Err(_) => self.prev_socket = None,
             }
-        };
+        }
         let poll_res = self.recv_state.poll_socket(
             cx,
             &mut self.inner,
@@ -602,8 +602,9 @@ impl State {
             // Traffic has arrived on self.socket, therefore there is no need for the abandoned
             // one anymore. TODO: Account for multiple outgoing connections.
             self.prev_socket = None;
+            prev_keep_going = false;
         }
-        Ok(poll_res.keep_going)
+        Ok(prev_keep_going || poll_res.keep_going)
     }
 
     fn handle_events(&mut self, cx: &mut Context<'_>, shared: &Shared) -> bool {
@@ -1048,6 +1049,7 @@ mod tests {
         net::UdpSocket,
         panic::{AssertUnwindSafe, catch_unwind},
         pin::pin,
+        task::Wake,
     };
 
     use udp::Transmit;
@@ -1125,6 +1127,84 @@ mod tests {
                 assert_eq!(progress.keep_going, keep_going);
                 assert!(!progress.received_connection_packet);
             }
+        }
+    }
+
+    #[test]
+    fn prev_socket_resumes_polling_after_work_budget_exhausted() {
+        let endpoint = EndpointRef::new(
+            Box::new(PendingSocket),
+            proto::Endpoint::new(Arc::new(EndpointConfig::default()), None, true),
+            false,
+            Arc::new(TokioRuntime),
+        );
+        // Hold a handle so the driver stays alive and returns Poll::Pending.
+        let _handle = endpoint.clone();
+
+        {
+            let mut state = endpoint.state.lock().unwrap();
+            let now = Instant::now();
+            // Calibrate the receive limiter to allow one work item per cycle.
+            state.recv_state.recv_limiter.start_cycle(|| now);
+            state.recv_state.recv_limiter.record_work(1);
+            state
+                .recv_state
+                .recv_limiter
+                .finish_cycle(|| now + RECV_TIME_BOUND);
+            state.prev_socket = Some(Box::new(ErrorSocket {
+                error: io::ErrorKind::ConnectionReset.into(),
+                remaining: 3,
+            }));
+        }
+
+        let wake_counter = Arc::new(WakeCounter::default());
+        let waker = Waker::from(wake_counter.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut driver = pin!(EndpointDriver(endpoint.clone()));
+
+        // Each of the first three polls hits the work budget on prev_socket and must self-wake.
+        for expected_wakes in 1..=3 {
+            assert!(driver.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(wake_counter.0.load(Ordering::SeqCst), expected_wakes);
+        }
+
+        // Once prev_socket drains to Poll::Pending, the driver must stop self-waking.
+        assert!(driver.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(wake_counter.0.load(Ordering::SeqCst), 3);
+    }
+
+    #[derive(Default)]
+    struct WakeCounter(AtomicUsize);
+
+    impl Wake for WakeCounter {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Debug)]
+    struct PendingSocket;
+
+    impl AsyncUdpSocket for PendingSocket {
+        fn create_sender(&self) -> Pin<Box<dyn UdpSender>> {
+            Box::pin(UnusedSender)
+        }
+
+        fn poll_recv(
+            &mut self,
+            _cx: &mut Context<'_>,
+            _bufs: &mut [IoSliceMut<'_>],
+            _meta: &mut [RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok("127.0.0.1:0".parse().unwrap())
         }
     }
 
